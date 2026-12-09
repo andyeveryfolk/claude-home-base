@@ -147,6 +147,9 @@ BOT_USER_ID = os.environ.get("BOT_USER_ID", "")
 # Display name for the bot (used in thread context formatting)
 BOT_DISPLAY_NAME = os.environ.get("BOT_DISPLAY_NAME", "Your AI Employee")
 
+# Long-lived token from `claude setup-token`; the only auth spawned Claude processes use.
+CLAUDE_CODE_OAUTH_TOKEN = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+
 # ---------------------------------------------------------------------------
 # Slack app (with signing secret for request verification)
 # ---------------------------------------------------------------------------
@@ -460,6 +463,13 @@ class LiveSession:
     pending_reactions: list = field(default_factory=list)
     # Highest 100k context threshold already announced in the thread
     ctx_notified_level: int = 0
+    # Model + effort the process was spawned with (respawn when config moves),
+    # the served model last announced in the thread, and human-message count
+    # for the per-model prompt cadence.
+    spawn_model: str = ""
+    spawn_effort: str = ""
+    model_notified: str = ""
+    human_msgs: int = 0
     # Opener guard (see _reader_loop): per-turn state for holding a short
     # first text block until we know whether a quick answer follows it.
     opener_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -536,6 +546,56 @@ MODEL_LIMIT_WINDOW = int(os.environ.get("MODEL_LIMIT_WINDOW", "3600"))
 _model_limit_lock = threading.Lock()
 _model_limit = {"until": 0.0, "model": ""}
 
+# Per-channel/DM model + effort and per-model prompts live in model-config.json
+# next to this script — the same file and shape upstream claude-home-base uses,
+# edited by the file explorer's /models page (or by hand). Read fresh on every
+# message: new threads spawn on the configured model, live threads respawn on
+# it (--resume, no context lost) before their next turn. No entry for a room →
+# "default_model"; none → PRIMARY_MODEL.
+MODEL_CONFIG_FILE = Path(__file__).resolve().parent / "model-config.json"
+DEFAULT_EFFORT = "medium"
+_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+# Codex models need upstream's bot_codex backend, which this install doesn't run.
+_CODEX_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "codex")
+
+
+def _load_model_config() -> dict:
+    try:
+        return json.loads(MODEL_CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # corrupt JSON must not take the bot down
+        logger.warning(f"model-config.json unreadable ({e}); using defaults")
+        return {}
+
+
+def resolve_model_settings(channel_id: str, user_id: str) -> tuple[str, str, str, int]:
+    """(model, effort, per-model prompt or "", prompt cadence) for a room.
+
+    DM per-user entry beats the channel entry, which beats default_model, which
+    beats PRIMARY_MODEL. The model-limit fallback applies on top (see
+    _apply_model_fallback). Cadence N > 0 re-sends the prompt with every Nth
+    human message so a standing instruction survives a long thread.
+    """
+    cfg = _load_model_config()
+    entry = dict(cfg.get("channels", {}).get(channel_id, {}))
+    if channel_id.startswith("D"):
+        entry.update({k: v for k, v in cfg.get("dm_users", {}).get(user_id, {}).items() if v})
+    model = entry.get("model") or cfg.get("default_model") or PRIMARY_MODEL
+    if model.lower().startswith(_CODEX_MODEL_PREFIXES):
+        logger.warning(f"model-config picks Codex model {model!r} for {channel_id}; no Codex backend here, using {PRIMARY_MODEL}")
+        model = PRIMARY_MODEL
+    effort = entry.get("effort") or cfg.get("default_effort") or DEFAULT_EFFORT
+    if effort not in _EFFORTS:
+        logger.warning(f"bad effort {effort!r} for {channel_id}; using {DEFAULT_EFFORT}")
+        effort = DEFAULT_EFFORT
+    prompt = (cfg.get("model_prompts", {}).get(model) or "").strip()
+    try:
+        every = max(int(cfg.get("model_prompt_cadence", {}).get(model) or 0), 0)
+    except (TypeError, ValueError):
+        every = 0
+    return _apply_model_fallback(model), effort, prompt, every
+
 # Auth failures: when the CLI's OAuth login lapses it synthesizes an assistant
 # message on every turn instead of running the model. Observed variants:
 #   "Failed to authenticate: OAuth session expired and could not be refreshed"
@@ -603,8 +663,9 @@ def _model_fallback_active() -> bool:
 
 def _apply_model_fallback(model):
     """The model a new process should use: FALLBACK_MODEL while a model limit
-    is active, otherwise whatever was configured."""
-    if FALLBACK_MODEL and _model_fallback_active() and (model or "") != FALLBACK_MODEL:
+    is active, otherwise whatever was configured. Only the primary model falls
+    back — a room deliberately set to another model keeps it."""
+    if FALLBACK_MODEL and _model_fallback_active() and (model or PRIMARY_MODEL) == PRIMARY_MODEL:
         return FALLBACK_MODEL
     return model
 
@@ -717,6 +778,9 @@ def _spawn_claude_process(
     user_id: str = "",
     thread_ts: str = "",
     channel: str = "",
+    model: str = "",
+    effort: str = DEFAULT_EFFORT,
+    model_prompt: str = "",
 ) -> subprocess.Popen:
     """Spawn a long-lived Claude CLI process with stream-json I/O.
 
@@ -731,9 +795,11 @@ def _spawn_claude_process(
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--verbose",
-        "--model", _apply_model_fallback(PRIMARY_MODEL),
-        "--effort", "medium",
+        "--model", model or _apply_model_fallback(PRIMARY_MODEL),
+        "--effort", effort,
     ]
+    if model_prompt:
+        cmd.extend(["--append-system-prompt", model_prompt])
     if user_id in SUPERVISOR_USERS:
         cmd.extend(["--permission-mode", "bypassPermissions"])
     elif user_id in RESTRICTED_USERS:
@@ -752,6 +818,11 @@ def _spawn_claude_process(
     )
 
     proc_env = {**os.environ}
+    # Auth: always use the long-lived setup-token from .env, never an API key
+    # or the /login credentials in CLAUDE_CONFIG_DIR (Nityesh, 2026-11-20).
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
+        proc_env.pop(k, None)
+    proc_env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_CODE_OAUTH_TOKEN
     if thread_ts:
         proc_env["CLAUDE_THREAD_TS"] = thread_ts
     if channel:
@@ -769,7 +840,8 @@ def _spawn_claude_process(
         env=proc_env,
     )
     perm_mode = "bypassPermissions" if user_id in SUPERVISOR_USERS else "dontAsk"
-    logger.info(f"Spawned Claude process pid={proc.pid} (resume={session_id or 'none'}, user={user_id}, permissions={perm_mode})")
+    logger.info(f"Spawned Claude process pid={proc.pid} (resume={session_id or 'none'}, user={user_id}, "
+                f"permissions={perm_mode}, model={cmd[cmd.index('--model') + 1]}, effort={effort})")
     return proc
 
 
@@ -805,6 +877,38 @@ def _post_skill_notice(session: LiveSession, skill: str, args_str: str) -> None:
         )
     except Exception as e:
         logger.warning(f"Failed to post skill notice: {e}")
+
+
+def _post_model_notice(session: LiveSession, model: str, prev: str) -> None:
+    """Post a small grey context-block notice naming the serving model.
+
+    `model` comes from message.model on the assistant event — the API's report
+    of which model produced the response, so it stays truthful under fallbacks.
+    Posted once per thread and again only if the served model changes.
+    """
+    try:
+        note = f"model: {model}" if not prev else f"model changed: {prev} → {model}"
+        slack_client.chat_postMessage(
+            channel=session.channel, thread_ts=session.thread_ts,
+            text=note,
+            blocks=[{"type": "context", "elements": [
+                {"type": "mrkdwn", "text": f":robot_face: _{note}_"}]}],
+        )
+    except Exception as e:
+        logger.warning(f"Failed to post model notice: {e}")
+
+
+def _track_model(session: LiveSession, data: dict) -> None:
+    """Announce the served model on the first main-loop assistant event, and
+    again if it changes mid-thread. Subagents may run other models; skip them.
+    CLI-synthesized messages (limit/auth notices) report model "<synthetic>"."""
+    if data.get("parent_tool_use_id"):
+        return
+    model = data.get("message", {}).get("model") or ""
+    if model and not model.startswith("<") and model != session.model_notified:
+        _post_model_notice(session, model, session.model_notified)
+        session.model_notified = model
+        _thread_models[session.thread_ts] = model
 
 
 def _track_context(session: LiveSession, data: dict) -> None:
@@ -894,6 +998,7 @@ def _reader_loop(session: LiveSession) -> None:
                     session.session_id = sid
 
             elif msg_type == "assistant":
+                _track_model(session, data)
                 _track_context(session, data)
                 content = data.get("message", {}).get("content", [])
                 main_loop = not data.get("parent_tool_use_id")
@@ -946,6 +1051,12 @@ def _reader_loop(session: LiveSession) -> None:
                                 session.held_timer.cancel()
                                 session.held_timer = None
                                 session.held_text = None
+                                # A second short line can be narration too
+                                # (Becky 11/12: "Checking the fix…" posted
+                                # 9s before the answer). Hold it the same way.
+                                if len(text) <= OPENER_MAX_CHARS and "\n" not in text:
+                                    session.held_text = text
+                                    continue
                             elif session.held_text:
                                 _release_held(session, "followed by text")
                             _emit_text(session, text)
@@ -1006,6 +1117,25 @@ def _retire_live_session(session: LiveSession) -> None:
     session._turn_done.set()
 
 
+def _needs_supervisor_upgrade(session: LiveSession, user_id: str) -> bool:
+    """A supervisor posting into a process spawned for a non-supervisor would
+    inherit its dontAsk mode for the life of the process (Kate 9/11, 11/23).
+    Such a session gets replaced with a bypass one on the same --resume id."""
+    return user_id in SUPERVISOR_USERS and session.user_id not in SUPERVISOR_USERS
+
+
+# thread_ts → served model last announced, so a respawn (model switch,
+# fallback, supervisor upgrade) announces "model changed" rather than repeating.
+_thread_models: dict[str, str] = {}
+
+
+def _needs_model_switch(session: LiveSession, channel: str, user_id: str) -> bool:
+    """model-config.json (or the model-limit fallback) now picks a different
+    model or effort than this process was spawned with."""
+    model, effort, _p, _e = resolve_model_settings(channel, user_id)
+    return (model, effort) != (session.spawn_model, session.spawn_effort)
+
+
 def _get_or_create_live_session(thread_ts: str, channel: str, user_id: str = "") -> LiveSession:
     """Get an existing live session or create a new one for a thread."""
     with _live_sessions_lock:
@@ -1026,11 +1156,15 @@ def _get_or_create_live_session(thread_ts: str, channel: str, user_id: str = "")
                 oldest.proc.kill()
 
         saved_session_id = _get_session(thread_ts)
+        model, effort, model_prompt, _every = resolve_model_settings(channel, user_id)
         proc = _spawn_claude_process(
             session_id=saved_session_id,
             user_id=user_id,
             thread_ts=thread_ts,
             channel=channel,
+            model=model,
+            effort=effort,
+            model_prompt=model_prompt,
         )
         session = LiveSession(
             proc=proc,
@@ -1038,7 +1172,11 @@ def _get_or_create_live_session(thread_ts: str, channel: str, user_id: str = "")
             channel=channel,
             thread_ts=thread_ts,
             user_id=user_id,
+            spawn_model=model,
+            spawn_effort=effort,
         )
+        # A respawned thread keeps announcing changes against what it last said.
+        session.model_notified = _thread_models.get(thread_ts, "")
         _live_sessions[thread_ts] = session
 
         threading.Thread(target=_reader_loop, args=(session,), daemon=True).start()
@@ -1843,7 +1981,10 @@ def process_message_async(event: dict) -> None:
         # starts the next turn, and its eyes reaction is still drained by the
         # reader on that turn's result. `stop`/`esc` remains the hard
         # interrupt for aborting a slow tool call outright.
-        if session.turn_lock.locked():
+        upgrade = _needs_supervisor_upgrade(session, user_id)
+        # A model change from model-config.json lands between turns; a message
+        # steered into a running turn stays on the running model.
+        if session.turn_lock.locked() and not upgrade:
             _send_to_claude(session, text)
             session.pending_reactions.append((reaction_channel, reaction_msg_ts))
             audit_interaction(event, "(steered into running turn)", 0.0, session.session_id)
@@ -1852,7 +1993,23 @@ def process_message_async(event: dict) -> None:
 
         # Acquire turn_lock — this serializes the send→wait cycle.
         # If another message is already being processed, we block here.
+        # A supervisor message never steers into a dontAsk turn; it waits for
+        # that turn to finish, then respawns the thread with bypass permissions.
         with session.turn_lock:
+            if upgrade:
+                _retire_live_session(session)
+                session = _get_or_create_live_session(thread_ts, channel, user_id=user_id)
+                logger.info(f"Supervisor {user_id} in dontAsk thread {thread_ts}: respawned with bypassPermissions")
+            elif _needs_model_switch(session, channel, user_id):
+                old = f"{session.spawn_model}/{session.spawn_effort}"
+                _retire_live_session(session)
+                session = _get_or_create_live_session(thread_ts, channel, user_id=user_id)
+                logger.info(f"Model config changed for thread {thread_ts}: {old} → "
+                            f"{session.spawn_model}/{session.spawn_effort}, respawned")
+            _m, _ef, cadence_prompt, every = resolve_model_settings(channel, user_id)
+            session.human_msgs += 1
+            if every and cadence_prompt and session.human_msgs % every == 0:
+                text = f"{text}\n\n{cadence_prompt}"
             timed_out = False
             for attempt in (0, 1):
                 session._on_text = on_text
@@ -2374,6 +2531,16 @@ def main():
 
     # Start idle session cleanup thread
     threading.Thread(target=_cleanup_idle_sessions, daemon=True).start()
+
+    # File explorer (upstream misc/file-explorer, behind the same Google login).
+    # Mounted here, not at import, so `bot.py --send` stays light. If it fails
+    # to load, the old /files/ browser keeps serving.
+    try:
+        import explorer_mount
+        flask_app.wsgi_app = explorer_mount.dispatcher(flask_app)
+        logger.info("File explorer mounted at / (old /files/ links redirect)")
+    except Exception as e:
+        logger.error(f"File explorer failed to load, keeping /files/ browser: {e}")
 
     flask_app.run(host="0.0.0.0", port=PORT)
 
