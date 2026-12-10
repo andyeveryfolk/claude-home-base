@@ -477,6 +477,10 @@ class LiveSession:
     turn_tool_seen: bool = False
     turn_posted: bool = False
     held_text: str | None = None
+    # v4: a short line held after something already posted this turn
+    # ("late"), and whether a tool call has followed it.
+    held_late: bool = False
+    held_late_tool: bool = False
     held_timer: threading.Timer | None = field(default=None, repr=False)
 
 
@@ -1006,7 +1010,9 @@ def _reader_loop(session: LiveSession) -> None:
                     if main_loop and isinstance(block, dict) and block.get("type") == "tool_use":
                         with session.opener_lock:
                             held = session.held_text
-                            if held and session.held_timer is None:
+                            if held and session.held_late:
+                                session.held_late_tool = True
+                            elif held and session.held_timer is None:
                                 if len(held) > OPENER_MAX_CHARS or "\n" in held:
                                     _release_held(session, "too long to be an opener")
                                 else:
@@ -1034,11 +1040,38 @@ def _reader_loop(session: LiveSession) -> None:
                         if not text:
                             continue
                         with session.opener_lock:
+                            short = len(text) <= OPENER_MAX_CHARS and "\n" not in text
+                            session.turn_text_seen = True
+                            if session.held_late:
+                                # v4: a late hold followed by a tool call and
+                                # then more text was narration; drop it.
+                                # Without a tool call between, it's just
+                                # consecutive text; post it.
+                                if session.held_late_tool:
+                                    logger.info(f"Opener guard: dropped late {session.held_text!r} in {session.thread_ts}")
+                                    session.held_text = None
+                                else:
+                                    _release_held(session, "followed by text")
+                                session.held_late = session.held_late_tool = False
+                                if short:
+                                    session.held_text = text
+                                    session.held_late = True
+                                    continue
+                                _emit_text(session, text)
+                                continue
+                            if session.turn_posted and short and not session.held_text:
+                                # v4: after the wait line posts, short lines
+                                # between tool calls are progress narration
+                                # (Grant 12/3, 12/10 CW builds: three each).
+                                # Hold; post at turn end if it was the last
+                                # text, drop if more text follows a tool call.
+                                session.held_text = text
+                                session.held_late = True
+                                continue
                             # Hold any block while nothing has posted this
                             # turn — narration also shows up after a few
                             # tool calls (Kate 10/19, after 5 calls).
                             first = not session.turn_posted and not session.held_text
-                            session.turn_text_seen = True
                             if first:
                                 # Hold until the next event says what it is.
                                 session.held_text = text
@@ -1059,6 +1092,10 @@ def _reader_loop(session: LiveSession) -> None:
                                     continue
                             elif session.held_text:
                                 _release_held(session, "followed by text")
+                                if short:
+                                    session.held_text = text
+                                    session.held_late = True
+                                    continue
                             _emit_text(session, text)
 
             elif msg_type == "result":
@@ -1071,6 +1108,7 @@ def _reader_loop(session: LiveSession) -> None:
                             session.held_text = None
                         else:
                             _release_held(session, "turn ended")
+                    session.held_late = session.held_late_tool = False
                     session.turn_text_seen = session.turn_tool_seen = session.turn_posted = False
                 sid = data.get("session_id")
                 if sid:
