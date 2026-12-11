@@ -1995,6 +1995,12 @@ def process_message_async(event: dict) -> None:
                 logger.info(f"Soft-SKIP detected (suppressed prose): {stripped!r}")
                 skip_detected = True
                 return
+        elif text_block.strip() == "SKIP":
+            # A later bare SKIP is never a reply: a steered message (Kate's
+            # 'Kaushik owns it', 12/11) can get its SKIP as a second block,
+            # which used to post the literal token to #editorial.
+            logger.info("Late SKIP suppressed (not the first text block)")
+            return
 
         all_texts.append(text_block)
         _clear_auth_failures()
