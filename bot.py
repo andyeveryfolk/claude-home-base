@@ -948,6 +948,11 @@ def _track_context(session: LiveSession, data: dict) -> None:
 # with nothing else posted. Otherwise drop it.
 OPENER_HOLD_SECS = 90
 OPENER_MAX_CHARS = 200
+# v5: an opener that states a wait ("about 20–30 minutes") is the wait line
+# itself. Post it at the first tool call instead of holding it, so narration
+# that follows can't knock it out (Grant 12/17: wait line dropped, a
+# narration line posted by the 90s timer instead).
+OPENER_WAIT_RE = re.compile(r"\b(minutes?|mins?|hours?)\b", re.I)
 
 
 def _emit_text(session: LiveSession, text: str) -> None:
@@ -1015,6 +1020,8 @@ def _reader_loop(session: LiveSession) -> None:
                             elif held and session.held_timer is None:
                                 if len(held) > OPENER_MAX_CHARS or "\n" in held:
                                     _release_held(session, "too long to be an opener")
+                                elif OPENER_WAIT_RE.search(held):
+                                    _release_held(session, "wait line")
                                 else:
                                     t = threading.Timer(OPENER_HOLD_SECS, _opener_timeout, args=(session, held))
                                     t.daemon = True
@@ -1087,8 +1094,13 @@ def _reader_loop(session: LiveSession) -> None:
                                 # A second short line can be narration too
                                 # (Becky 11/12: "Checking the fix…" posted
                                 # 9s before the answer). Hold it the same way.
+                                # v5: no 90s timer for it either; only the
+                                # turn's first block can be a wait line.
+                                # Hold it late: dropped if a tool call and
+                                # more text follow, posted at turn end if last.
                                 if len(text) <= OPENER_MAX_CHARS and "\n" not in text:
                                     session.held_text = text
+                                    session.held_late = True
                                     continue
                             elif session.held_text:
                                 _release_held(session, "followed by text")
